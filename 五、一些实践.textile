@@ -1,6 +1,322 @@
-1：容器集群内部解析：coredns
-2：私有镜像仓库：harbor
-3：Pod与Node亲和性调度
-4：主容器与sidcare容器标准
-5：Pod多副本路径冲突解决方案
-6：HPA弹性扩缩容实践
+##1：容器集群内部解析：coredns
+一、CoreDns对于容器集群的意义
+      DNS顾名思义就是域名转换系统，将IP地址具体化为可读性更优的域名地址。而在容器集群中也一样。在容器集群中，每个pod都会有一个单独的ip地址，
+pod与pod之间相互调用也需要通过pod的ip地址来进行通讯。但是众所周知pod的生命周期短，每一次的变更，发布等等操作都会导致Pod的ip地址变更，
+这样服务与服务器之间的调用就会变得极其繁琐。因此容器集群提出了另外一个概念service-ip，这是一个抽象于pod层之上的一个对象，service与pod是
+绑定关系，service还对Pod提供了一层负载功能，类似与一个小型nginx，且service也有ip对外提供服务。这样pod无论做任何变更，通过service都能访问到
+后端的pod资源。service同时也提供了一个具象化的名称「由管理员自定义」，但是碰到某些原因service的ip地址也会发生变更，此时服务间的调用关系还得
+更改ip通讯地址，显得非常麻烦。这时候coredns就可以出场了，通过coredns的解析，服务直接的调用通过service负载到pod上，且调用时不再需要通过IP地址
+，只需要通过service的名称即可，这样无论是Pod还是service，ip地址怎样发生变更都无所谓，因为service的名称不会变，通过coredns做到service-name
+解析，但是此功能仅限于容器集群内部使用。coredns还可以做到使用宿主机DNS作为上游dns源，使容器可以去宿主机共享dns解析资源。
+
+二、CoreDns部署
+1：修改kubelet.service服务启动文件，设置clutser-dns地址，一般为service网段的第二个地址
+      --cluster-dns=10.201.0.2
+2：修改coredns部署yaml文件，coredns以deployment多副本模式运行在集群中
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+name: coredns
+namespace: kube-system
+labels:
+kubernetes.io/cluster-service: "true"
+addonmanager.kubernetes.io/mode: Reconcile
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+labels:
+kubernetes.io/bootstrapping: rbac-defaults
+addonmanager.kubernetes.io/mode: Reconcile
+name: system:coredns
+rules:
+- apiGroups:
+- ""
+resources:
+- endpoints
+- services
+- pods
+- namespaces
+verbs:
+- list
+- watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+annotations:
+rbac.authorization.kubernetes.io/autoupdate: "true"
+labels:
+kubernetes.io/bootstrapping: rbac-defaults
+addonmanager.kubernetes.io/mode: EnsureExists
+name: system:coredns
+roleRef:
+apiGroup: rbac.authorization.k8s.io
+kind: ClusterRole
+name: system:coredns
+subjects:
+- kind: ServiceAccount
+name: coredns
+namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+name: coredns
+namespace: kube-system
+labels:
+addonmanager.kubernetes.io/mode: EnsureExists
+data:
+Corefile: |
+.:53 {
+errors
+health
+kubernetes cluster.local 10.200.0.0/16       ##该网段按照实际service段填写
+proxy . /etc/resolv.conf                                 ##使用宿主机dns地址作为coredns上游dns
+cache 30
+}
+---
+apiVersion: extensions/v1beta1
+kind: Deployment
+metadata:
+name: coredns
+namespace: kube-system
+labels:
+k8s-app: coredns
+kubernetes.io/cluster-service: "true"
+addonmanager.kubernetes.io/mode: Reconcile
+kubernetes.io/name: "CoreDNS"
+spec:
+replicas: 2                          ##副本数为2
+strategy:
+type: RollingUpdate
+rollingUpdate:
+maxUnavailable: 1
+selector:
+matchLabels:
+k8s-app: coredns
+template:
+metadata:
+labels:
+k8s-app: coredns
+spec:
+serviceAccountName: coredns
+tolerations:
+- key: node-role.kubernetes.io/master
+effect: NoSchedule
+- key: "CriticalAddonsOnly"
+operator: "Exists"
+containers:
+- name: coredns
+image: harbor.internal.zenmen.com/basis/coredns:1.0.6     ##coredns镜像地址按照实际地址修改
+imagePullPolicy: IfNotPresent
+resources:
+limits:
+memory: 170Mi
+requests:
+cpu: 100m
+memory: 70Mi
+args: [ "-conf", "/etc/coredns/Corefile" ]
+volumeMounts:
+- name: config-volume
+mountPath: /etc/coredns
+ports:
+- containerPort: 53
+name: dns
+protocol: UDP
+- containerPort: 53
+name: dns-tcp
+protocol: TCP
+livenessProbe:
+httpGet:
+path: /health
+port: 8080
+scheme: HTTP
+initialDelaySeconds: 60
+timeoutSeconds: 5
+successThreshold: 1
+failureThreshold: 5
+dnsPolicy: Default
+volumes:
+- name: config-volume
+configMap:
+name: coredns
+items:
+- key: Corefile
+path: Corefile
+---
+apiVersion: v1
+kind: Service
+metadata:
+name: coredns
+namespace: kube-system
+labels:
+k8s-app: coredns
+kubernetes.io/cluster-service: "true"
+addonmanager.kubernetes.io/mode: Reconcile
+kubernetes.io/name: "CoreDNS"
+spec:
+selector:
+k8s-app: coredns
+clusterIP: 10.201.0.2                 ##coredns使用的具体地址
+ports:
+- name: dns
+port: 53
+protocol: UDP
+- name: dns-tcp
+port: 53
+protocol: TCP
+3：部署coredns
+      kubectl apply -f coredns.yaml
+4：查看coredns部署状态
+      kubectl get pod n kube system -o wide
+
+5：查看coredns运行日志
+      kubectl logs coredns-5bfd4f4d76-mvc74 -n kube-system
+
+6：coredns.yaml示例文件
+coredns.yaml
+三、CoreDns验证
+1：首先查看全局service实际信息
+      kubectl get svc --all-namespaces
+
+2：进入容器测试ping结果，同namespace下测试
+
+3：进入容器测试ping结果，不同namespace下测试，不同namespace解析需带上域名后缀
+
+4：service其实就是pod的上一层，为绑定的后端pod提供一个统一的对外服务的功能
+
+
+##2：私有镜像仓库：harbor
+一、简介
+Docker容器应用的开发和运行离不开可靠的镜像管理，虽然Docker、Aliyun、DaoCloud等也提供了公共的镜像仓库，
+但是从安全和效率等方面 考虑，部署自己私有环境内的Registry也是非常必要的。但Docker Registry本身功能比较单一，
+操作及权限管理极其不方便，部分功能只能借助官方提供的API来实现。Harbor是由VMware公司开源的企业级的Do cker Registry管理项目，
+它包括权限管理(RBAC)、LDAP、日志审核、管理界面、自我注册、镜像复制等，关键是完全支持中文。并且harbor提供镜像库复制功能，
+即我们实际使用时可以在多地部署harbor镜像库，开启镜像库复制功能，在多个镜像库前端放置nginx提供统一负载入库，这样就可以实现
+镜像库的高可用方案，是一款管非常方便的 镜像仓库管理工具。
+且万能钥匙的harbor镜像仓库是部署在k8s容器之中，由ingress-nginx代理harbor的容器入口。
+
+
+##3：Pod与Node亲和性调度
+Affinity 翻译成中文是“亲和性”，它对应的是 Anti-Affinity，我们翻译成“互斥”。这两个词比较形象，可以把 pod 选择 node 的过程类比成磁铁的吸引和互斥，不同的是除了简单的正负极之外，pod 和 node 的吸引和互斥是可以灵活配置的。
+Affinity的优点：
+匹配有更多的逻辑组合，不只是字符串的完全相等
+调度分成软策略(soft)和硬策略(hard)，在软策略下，如果没有满足调度条件的节点，pod会忽略这条规则，继续完成调度。
+目前主要的node affinity：
+requiredDuringSchedulingIgnoredDuringExecution
+表示pod必须部署到满足条件的节点上，如果没有满足条件的节点，就不停重试。其中IgnoreDuringExecution表示pod部署之后运行的时候，如果节点标签发生了变化，不再满足pod指定的条件，pod也会继续运行。
+requiredDuringSchedulingRequiredDuringExecution
+表示pod必须部署到满足条件的节点上，如果没有满足条件的节点，就不停重试。其中RequiredDuringExecution表示pod部署之后运行的时候，如果节点标签发生了变化，不再满足pod指定的条件，则重新选择符合要求的节点。
+preferredDuringSchedulingIgnoredDuringExecution
+表示优先部署到满足条件的节点上，如果没有满足条件的节点，就忽略这些条件，按照正常逻辑部署。
+preferredDuringSchedulingRequiredDuringExecution
+表示优先部署到满足条件的节点上，如果没有满足条件的节点，就忽略这些条件，按照正常逻辑部署。其中RequiredDuringExecution表示如果后面节点标签发生了变化，满足了条件，则重新调度到满足条件的节点。
+软策略和硬策略的区分是有用处的，硬策略适用于 pod 必须运行在某种节点，否则会出现问题的情况，比如集群中节点的架构不同，而运行的服务必须依赖某种架构提供的功能；软策略不同，它适用于满不满足条件都能工作，但是满足条件更好的情况，比如服务最好运行在某个区域，减少网络传输等。这种区分是用户的具体需求决定的，并没有绝对的技术依赖。
+场景一：设置混部节点Allocatable资源，当Pod申请资源达到这个值，拒绝Pod调度
+例：system-reserved=cpu=12,memory=24Gi、PodAllocatable资源为12C24G
+
+场景二：设每个Pod申请资源为4C8G，限制节点可调度Pod数为2，超过该数量Pod将不能被该节点调度
+例：max-pods=2、该限制于场景一相结合，Allocatable资源值和已经使用值之间资源必须超过4C8G才能调度到Pod，如调度到该节点的Pod资源利用总量超过系统预留资源值时候Pod将被驱逐
+
+场景三：设该节点已经调度了两个Pod，该节点非容器业务资源陡增，资源使用率逼近系统预留值，此时系统预留值
+               和使用值之间资源已被侵占，容器无生存空间，Pod将被驱逐。第一调度策略将寻找其他适合的混部节点，
+               如混部节点均不满足调度，匹配第二调度策略调度至专区节点RUN。
+例：eviction-hard=cpu.available<2,memory.available<4096Mi,nodefs.available<%10,nodefs.inodesFree<10%、系统cpu可用资源不足2c，内存可用值低于4G，磁盘使用率低于%10，磁盘inode低于%10，Pod将被驱逐
+
+示例
+这是一个用于说明节点 Allocatable 计算方式的示例：
+节点拥有 32Gi 内存，16 核 CPU 和 100Gi 存储
+--system-reserved 设置为 cpu=500m,memory=1Gi,storage=1Gi
+--eviction-hard 设置为 memory.available<500Mi,nodefs.available<10%
+在这个场景下，Allocatable 将会是 14.5 CPUs、28.5Gi 内存以及 98Gi 存储。调度器保证这个节点上的所有 pod 请求的内存总量不超过 28.5Gi，存储不超过 88Gi。当 pod 的内存使用总量超过 28.5Gi 或者磁盘使用总量超过 88Gi 时，Kubelet 将会驱逐它们。如果节点上的所有进程都尽可能多的使用 CPU，则 pod 加起来不能使用超过 14.5 CPUs 的资源。
+当没有执行system-reserved 且系统守护进程使用量超过其预留时，如果节点内存用量高于 31.5Gi 或存储大于 90Gi，kubelet 将会驱逐 pod。
+
+
+##4：Pod多副本路径冲突解决方案
+一、背景说明
+当前业务生产环境日志及数据规范为存储在指定的路径中，然后通过crontab轮询脚本将日志数据压缩并存储至MFS中。在逐步将
+业务搬上容器集群之后，为了兼容生产环境日志规范，我们对容器采用hostpath方式挂载日志路径，将容器日志统一落地到node节点
+挂载的共享存储中。但是当我们需要给某些服务进行扩容时，即给Pod容器增加副本，由于它们挂载的存储路径一致，此时会出现
+多个pod同时操作同一个日志文件的可能，在某些场景下可能会造成服务崩溃，如果让开发去改造，成本非常高。为了解决该问题，
+我们在pod部署的时候，通过pod的lifecycle+postStart功能，在pod初始化时完成日志路径初始化和软链接。
+二、示例图
+
+三、实现步骤「以广告服务举例」
+1：在节点上创建存储路径/data-logs/ad，/data-logs为共享存储路径
+      mkdir /data-logs/ad
+2：在该容器服务yaml文件中加入poststart功能，该poststart功能即是
+在容器启动之前将业务日志软链至新建的日志路径中，然后该路径通过hostpath映射进入宿主机节点中。
+      lifecycle:
+        postStart:
+          exec:
+            command: ["/bin/sh","-c","rm -rf /data/app/ad-tools/logs && mkdir -p /data-log/`hostname` && ln -s /data-log/`hostname` /data/app/ad-tools/logs"]
+3：在该容器服务yaml文件中，创建容器与宿主机之间的映射关系。
+      volumeMounts:
+      - mountPath: /data-log/
+        name: vol1
+      volumes:
+      - hostPath:
+        path: /data-logs/ad
+        type: ""
+4：将该业务容器扩容至四个副本pod
+
+5：查看容器内部/data-log/软链路径下内容
+
+6：查看宿主机节点上/data-logs下容器映射内容
+
+根据以上可以看到容器的日志通过软链的方式，再映射至节点上是根据容器名做了区分的，这样无论Pod扩容多少副本容器，
+在通过hostpath映射至宿主机节点上时都不会出现多pod同时读写一个文件的情况。
+
+
+##5：HPA弹性扩缩容实践
+一、Kubernetes中HPA概念
+HPA全称Horizontal Pod Autoscaler，可以实现基于CPU以及MEMORY使用率的Pod自动伸缩的功能，HPA基于Master Node上的kube-controller-manager服务，
+周期性的检测Pod的CPU及MEMORY使用率(需要事先安装heapster)，通过在HPA中预定义的资源使用率以及伸缩结果来自动调度Pod的伸缩。
+在Pod承受较大的资源压力时，就会触发HPA对Pod进行横向扩容操作，以保证有足够的后端服务资源应对高峰压力。待压力退去后HPA就会按照扩容之前的状态
+将Pod数量逐步还原，退还侵占资源。
+「使用HPA功能之前，需预估集群有足够的计算节点支撑扩容，且Pod必须设置了资源使用量。」
+
+二、1.15.X版本部署HPA
+1：在集群中部署heapster
+heapster.yaml
+需修改image为对应的仓库地址镜像
+
+2：添加kube-controller-manager支持，在启动参数中加入：
+--horizontal-pod-autoscaler-use-rest-clients=false
+然后重启kube-controller-manager进程
+
+3：部署heapster到集群中
+      kubectl apply -f heapster.yaml
+看到heapster容器正常run起来，执行kubectl top node看到如下输出即正常
+
+三、HPA验证效果
+1：创建一个HPA
+kubectl apply -f hpa.yaml
+apiVersion: autoscaling/v2beta1
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gwj # HPA名称
+  namespace: default #作用在default命名空间下
+spec:
+  maxReplicas: 5 # 最大副本数
+  minReplicas: 1 # 最小副本数
+  scaleTargetRef: 
+    apiVersion: apps/v1beta1
+    kind: Deployment 
+    name: gwj # 监控名为gwj的deployment
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        targetAverageUtilization: 30 #cpu利用率达到30%
+    - type: Resource
+      resource:
+        name: memory
+        targetAverageUtilization: 30 #内存利用率达到30%
+
+2：查看HPA及Pod状态
+
+3：往gwj的deployment中导入大流量压力测试
+
+可以看到名为gwj的deployment已经按照HPA预设置扩到了5个
