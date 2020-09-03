@@ -1,0 +1,445 @@
+# 1：三种网络方案
+  ### 1.1：flannel-vxlan网络方案
+一、介绍
+1：Flannel实质上是一种“覆盖网络(overlay network)”，也就是将TCP数据包装在另一种网络包里面进行路由转发和通信，目前已经支持UDP、VxLAN、AWS VPC和GCE路由等数据转发方式，
+2：Flannel通过在etcd中维护了一张节点间的路由表，同时flannel也通过etcd中的维护的subnet分配子网段，所有节点上的Pod虚拟IP则由节点分配。
+3：使用Flannel网络时，每台物理机节点中会启动一个flannel.1的虚拟网卡作为该节点上的容器网络网关，使用docker0作为网桥，由在每台宿主机上运行的flanneld进程同步etcd中的变化的
+路由表。
+4：Flannel网络使用的是vxlan覆盖网络，容器请求从一个pod中出来后，通过docker0做一层报文头的封装，通过flanneld寻址到其他节点的目标，flannel.1会将具体的报文信息送至目标节点，
+目标节点再进行拆包送达至目标容器。
+5：支持跨网络间互联，支持VPC网络隔离，不支持网络策略，会有一定的网络性能消耗。需要通过etcd集群单独存储所有网络信息。
+
+
+二、部署版本【可选】
+kubernetes：v1.15.3 & v1.12.8
+Flannel：v0.10.0
+flanneld
+mk-docker-opts.sh
+remove-docker0.sh
+CNI：0.3.1
+cni.tgz
+Docker：18.06.3-ce
+
+三、生成证书及私钥
+1：创建flannel证书
+      vim kube-router.json   
+{
+  "CN": "flanneld",
+  "hosts": [],
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "k8s",
+      "OU": "System"
+    }
+  ]
+}
+2：生成kube-router证书 
+  cfssl gencert -ca=/opt/kubernetes/ssl/ca.pem \ -ca-key=/opt/kubernetes/ssl/ca-key.pem \ -config=/opt/kubernetes/ssl/ca-config.json \ -profile=kubernetes flanneld-csr.json | cfssljson -bare flanneld
+
+
+四、部署Flannel 【二进制】
+1：创建flannel配置文件
+      vim /opt/kubernetes/cfg/flannel
+      FLANNEL_ETCD="-etcd-endpoints=https://10.11.3.79:2379,https://10.11.3.81:2379,https://10.11.3.108:2379"  ##根据实际etcd集群信息修改
+      FLANNEL_ETCD_KEY="-etcd-prefix=/kubernetes/network"
+      FLANNEL_ETCD_CAFILE="--etcd-cafile=/opt/kubernetes/ssl/ca.pem"
+      FLANNEL_ETCD_CERTFILE="--etcd-certfile=/opt/kubernetes/ssl/flanneld.pem"
+      FLANNEL_ETCD_KEYFILE="--etcd-keyfile=/opt/kubernetes/ssl/flanneld-key.pem"
+2：配置docker使用Flannel
+      vim /etc/systemd/system/docker.service  
+      After=network-online.target firewalld.service flannel.service
+      Wants=network-online.target
+      Requires=flannel.service
+      [Service]
+      Type=notify
+      EnvironmentFile=-/run/flannel/docker
+      ExecStart=/usr/bin/dockerd $DOCKER_OPTS
+3：创建flannel服务启动文件
+      vim /etc/systemd/system/flannel.service      
+      [Unit]
+      Description=Flanneld overlay address etcd agent
+      After=network.target
+      Before=docker.service
+      [Service]
+     EnvironmentFile=-/opt/kubernetes/cfg/flannel
+     ExecStartPre=/opt/kubernetes/bin/remove-docker0.sh
+     ExecStart=/opt/kubernetes/bin/flanneld ${FLANNEL_ETCD} ${FLANNEL_ETCD_KEY} ${FLANNEL_ETCD_CAFILE} ${FLANNEL_ETCD_CERTFILE} ${FLANNEL_ETCD_KEYFILE}
+     ExecStartPost=/opt/kubernetes/bin/mk-docker-opts.sh -d /run/flannel/docker
+     Type=notify
+     [Install]
+     WantedBy=multi-user.target
+     RequiredBy=docker.service
+4：启动flanneld
+      systemctl enable flannel
+      systemctl daemon-reload
+      systemctl start flannel
+      systemctl status flannel
+
+  ### 1.2：calico-ipinip网络方案
+一、介绍
+1：calico-ipin-ip实质上也是一种隧道通信技术，通过在宿主机上启动一个tunl0的虚拟网卡，将容器数据包装在另一种网络包里面进行路由转发和通信。和calico-bgp一样也是支持
+node-to-node mesh以及route reflector两种模式，小规模下使用node-to-node mesh互联模式，大规模下就得使用BGP route reflector做路由反射。同时ipinin也支持cross-subnet，
+同网段之间实现BGP直连，跨节点间通过tunl0隧道封装。
+2：calico-ipinip将所有节点间的路由网络信息存储在etcd中，calico-node会读取etcd中信息来同步所有节点间网络信息。
+3：使用calico-ipinip网络时，每台物理机节点中会启动一个tunl0的虚拟网卡作为该节点上的容器网络网关，由bgp协议同步节点间路由信息，建立网络邻居实现容器网络间的互联。
+4：calico-ipinip网络使用的是隧道技术，容器请求从一个pod中出来后，通过tunl0做一层封装，通过路由表寻址到其他节点的目标，tunl0会将具体的报文信息通过物理网卡送至目标节点，
+目标节点tunl0再进行拆包送达至目标容器。
+5：支持跨网络间互联，不支持VPC网络隔离，支持网络策略，会有一定的网络性能消耗。需要通过etcd集群单独存储所有网络信息。
+
+二、部署版本【可选】
+kubernetes：v1.15.3
+calicoctl：v1.6.4
+calicoctl
+calico-node：v3.1.3【docker-image】
+kube-controllers:v3.1.3 【docker-image】
+CNI：v3.1.3
+Docker：18.06.3-ce
+
+三、获取集群证书
+1：获取ca证书
+      cat /opt/kubernetes/ssl/ca.pem | base64 | tr -d '\n'
+2：获取etcd-ca证书
+     cat /opt/kubernetes/ssl/etcd.pem | base64 | tr -d '\n'
+3：获取etcd秘钥
+      cat /opt/kubernetes/ssl/etcd-key.pem | base64 | tr -d '\n'
+
+四、部署calico-ipinip【daemonset】
+1：修改calico.yaml中etcd集群信息，填入实际etcd集群IP信息
+2：创建calico-node目录
+      mkdir -p /etc/cni/net.d
+3：修改calico.yaml中CALICO_IPV4POOL_IPIP为Always
+4：修改calico.yaml中CALICO_IPV4POOL_CIDR，填入提前规划好的pod cidr地址段
+5：将获取到的内容按照calico.yaml文件格式中的内容填入
+6：启动calico-node
+      kubectc create -p calico.yaml
+ 
+calico.yaml
+
+五，使用calicoctl
+1：创建calicoctl配置文件
+     vim /etc/calico/calicoctl.cfg
+     apiVersion: v1
+     kind: calicoApiConfig
+     metadata:
+     spec:
+     datastoreType: "etcdv2"
+     etcdEndpoints: https://10.2.23.137:2379,https://10.2.23.31:2379,https://10.2.23.159:2379
+     etcdKeyFile: "/opt/kubernetes/ssl/etcd-key.pem"
+     etcdCertFile: "/opt/kubernetes/ssl/etcd.pem"
+     etcdCACertFile: "/opt/kubernetes/ssl/ca.pem"
+2：查看calico状态
+      calicoctl get node ##如使用全互联模式下，则保持现状即可
+3：添加bgp-ippool
+     vim bgpippool.yaml
+     - apiVersion: v1
+       kind: ipPool
+       metadata:
+         cidr: 10.200.0.0/16
+       spec:
+         ipip:
+           enabled: true
+           mode: always
+         nat-outgoing: true
+      calicoctl apply -f  bgppool.yaml
+4：使用route reflector模式
+      vim bgppeer.yaml
+      apiVersion: v1
+      kind: bgpPeer
+      metadata:
+        peerIP: 10.2.23.126    ##实际交换机IP
+        scope: global
+      spec:
+        asNumber: 64648    ##实际交换机AS号
+      calicoctl apply -f bgppeer.yaml
+5：关闭全互联模式
+      calicoctl config set nodeToNodeMesh off
+
+
+  ### 1.3：calico-bgp网络方案
+一、介绍
+1：calico是endpoints组成的网络是单纯的三层网络，报文的流向完全通过路由规则控制，不适用重叠网络，即没有overlay等额外开销。也不会在物理机上启动任何虚拟设备，容器间网络完全基于
+三层网络之间互联，通过路由寻址。
+2：采用虚拟路由代替虚拟交换，每一台虚拟路由器通过BGP协议传播可达信息（路由）到其他虚拟或物理路由器。并且通过自带的police实现网络间acl控制
+3：calico缺点是路由的数目与容器数目相同，非常容易超过路由器、三层交换、甚至node的处理能力，从而限制了整个网络的扩张。
+4：calico也提供了大规模集群下的网络控制方案，即route reflector，将几个节点或者直接将交换机作为rr节点，作为路由反射器，其他节点直接学习到整个网络间的路由规则
+5：calico的每个node上会设置大量的iptables规则、路由。calico的原理决定了它不可能支持VPC，容器只能从calico设置的网段中获取ip。Calico 的三层方案是直接在 host 上进行路由寻址，那么对于多租户如果使用同一个 CIDR 网络就面临着地址冲突的问题。不可跨网段。
+6：不支持跨网络间互联，不支持VPC网络隔离，支持网络策略，网络性能与物理网卡相同，达到最佳。需要通过etcd集群单独存储所有网络信息
+
+
+二、部署版本【可选】
+kubernetes：v1.15.3
+calicoctl：v1.6.4
+calicoctl
+calico-node：v3.1.3【docker-image】
+kube-controllers:v3.1.3 【docker-image】
+CNI：v3.1.3
+Docker：18.06.3-ce
+
+三、获取集群证书
+1：获取ca证书
+      cat /opt/kubernetes/ssl/ca.pem | base64 | tr -d '\n'
+2：获取etcd-ca证书
+     cat /opt/kubernetes/ssl/etcd.pem | base64 | tr -d '\n'
+3：获取etcd秘钥
+      cat /opt/kubernetes/ssl/etcd-key.pem | base64 | tr -d '\n'
+
+四、部署calico-ipinip【daemonset】
+1：修改calico.yaml中etcd集群信息，填入实际etcd集群IP信息
+2：创建calico-node目录
+      mkdir -p /etc/cni/net.d
+3：修改calico.yaml中CALICO_IPV4POOL_IPIP为off
+4：修改calico.yaml中CALICO_IPV4POOL_CIDR，填入提前规划好的pod cidr地址段
+5：将获取到的内容按照calico.yaml文件格式中的内容填入
+6：启动calico-node
+      kubectc create -p calico.yaml
+calico.yaml
+
+五，使用calicoctl
+1：创建calicoctl配置文件
+     vim /etc/calico/calicoctl.cfg
+     apiVersion: v1
+     kind: calicoApiConfig
+     metadata:
+     spec:
+     datastoreType: "etcdv2"
+     etcdEndpoints: https://10.2.23.137:2379,https://10.2.23.31:2379,https://10.2.23.159:2379
+     etcdKeyFile: "/opt/kubernetes/ssl/etcd-key.pem"
+     etcdCertFile: "/opt/kubernetes/ssl/etcd.pem"
+     etcdCACertFile: "/opt/kubernetes/ssl/ca.pem"
+2：查看calico状态
+      calicoctl get node ##如使用全互联模式下，则保持现状即可
+3：添加bgp-ippool
+     vim bgpippool.yaml
+     - apiVersion: v1
+       kind: ipPool
+       metadata:
+         cidr: 10.200.0.0/16
+       spec:
+         ipip:
+           enabled: false
+         nat-outgoing: true
+      calicoctl apply -f  bgppool.yaml
+4：使用route reflector模式
+      vim bgppeer.yaml
+      apiVersion: v1
+      kind: bgpPeer
+      metadata:
+        peerIP: 10.2.23.126    ##实际交换机IP
+        scope: global
+      spec:
+        asNumber: 64648    ##实际交换机AS号
+      calicoctl apply -f bgppeer.yaml
+5：关闭全互联模式
+      calicoctl config set nodeToNodeMesh off
+
+
+# 2：存储落地方案
+一、chubao-csi yaml文件、镜像地址需根据环境实际情况更改
+csi-controller-deployment.yaml
+csi-node-daemonset.yaml
+csi-rbac.yaml
+csi-storageclass.yaml
+
+二、根据实际情况修改csi-storageclass
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: chubaofs-sc   ##存储类名称
+provisioner: csi.chubaofs.com   ##存储类标识
+reclaimPolicy: Retain    ##回收策略
+parameters:
+  masterAddr: "10.2.12.144:17010,10.2.13.140:17010,10.2.13.21:17010"    ##master地址
+  owner: "cfs"                 ##owner用户
+  consulAddr: "http://10.2.72.21:8500"    ##consul地址
+  logLevel: "error"         ##日志打印级别
+
+三、创建chubao-csi到容器集群中
+kubectl apply -f csi-rbac.yaml
+kubectl apply -f csi-storageclass.yaml
+kubectl apply -f csi-node-daemonset.yaml
+kubectl apply -f csi-controller-deployment.yaml
+待所有Pod状态为run即成功
+
+四、定义存储类PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gwj-test     ##指定该PVC名称
+  namespace: default  ##指定该PVC所在命名空间
+spec:
+  accessModes:
+    - ReadWriteOnce   ##指定该PVC读写级别
+  resources:
+    requests:
+      storage: 10Gi   ##指定该存储类申请空间大小
+  storageClassName: chubaofs-sc   ##该PVC对接的存储类
+
+kubectl apply -f xx-pvc.yml：创建该PVC
+
+五、挂载存储类PV，在定义pod的yaml中加入如下段类内容，即可将创建好的存储类PVC挂载进该pod的/data目录中
+spec:
+  containers:
+    - name: csi-demo
+      image: alpine:3.10.3
+      volumeMounts:
+        - name: mypvc
+          mountPath: /data
+  volumes:
+    - name: mypvc
+      persistentVolumeClaim:
+        claimName: gwj-test
+
+
+# 3：监控可视化方案
+一、脚本监控方案
+该监控套件有两个脚本，一个是自动发现主机上的docker容器脚本，另一个是用python写的获取每个docker容器的系统状态，
+包括CPU使用率， 内存使用率以及网络资源使用率。由于秉承着docker的优良传统，容器即服务的理念，即每个容器相当于
+一个单独的进程，因此监控到容器的内存，CPU，网络流量就相当于监控此进程的性能占用状态。
+
+二、自动发现docker images脚本介绍
+1:编辑该shell脚本docker_low_discovery.sh，内容如下:
+#!/bin/bash
+#Fucation:docker low-level discovery
+docker() {
+port=($(sudo docker ps |grep -v "CONTAINER ID"| awk '{print $NF}'|egrep -Ev "r-i|r-n|r-h")) printf '{\n'
+printf '\t"data":[\n'
+for key in ${!port[@]}
+do
+if [[ "${#port[@]}" -gt 1 && "${key}" -ne "$((${#port[@]}-1))" ]];then
+printf '\t {\n'
+printf "\t\t\t\"{#CONTAINERNAME}\":\"${port[${key}]}\"},\n"
+else [[ "${key}" -eq "((${#port[@]}-1))" ]]
+printf '\t {\n'
+printf "\t\t\t\"{#CONTAINERNAME}\":\"${port[${key}]}\"}\n"
+fi done
+printf '\t ]\n' printf '}\n'
+}
+case 'docker' in docker)
+docker
+;;
+*)
+echo "Usage:`basename $0` {docker}" ;;
+esac
+2:在启动了docker的服务器上执行该脚本sh docker_low_discovery.sh，可以看到会将所有的docker容器以json的 格式打印出来。
+
+3:将此脚本部署在zabbix的monitor_scripts目录中，并chown zabbix:zabbix docker_low_discovery.sh && chmod 755 docker_low_discovery.sh
+授予zabbix执行权限
+
+三、docker系统状态脚本介绍
+1:该python脚本需要依赖于python的docker、urlli3、requests三个模块，需要执行第二步中的操作
+2:pip install --upgrade pip，pip uninstall requests，pip uninstall urllib3，pip install requests，
+pip install urllib3，pip install docker-py 3:在服务器上直接执行python进入交互，执行import docker
+出现如下界面代表成功
+
+4:将docker的socket文件docker.sock授予可写权限，chmod 666 /var/run/docker.sock(路径根据服务器环境来) 5:编辑python脚本docker_monitor.py，内容如下
+#!/usr/bin/env python
+# --*-- coding:utf-8 --*--
+from docker import Client import sys
+import subprocess
+import os
+import json
+def check_container_stats(container_name,collect_item): container_collect=docker_client.stats(container_name) old_result=json.loads(container_collect.next()) new_result=json.loads(container_collect.next()) container_collect.close()
+if collect_item == 'cpu_total_usage':
+result=new_result['cpu_stats']['cpu_usage']['total_usage'] - old_result['cpu_stats']['cpu_usage']['total_usage']
+elif collect_item == 'cpu_system_usage':
+result=new_result['cpu_stats']['system_cpu_usage'] - old_result['cpu_stats']['system_cpu_usage']
+elif collect_item == 'cpu_percent':
+cpu_total_usage=new_result['cpu_stats']['cpu_usage']['total_usage'] - old_result['cpu_stats']['cpu_usage']['total_usage'] cpu_system_uasge=new_result['cpu_stats']['system_cpu_usage'] - old_result['cpu_stats']['system_cpu_usage'] cpu_num=len(old_result['cpu_stats']['cpu_usage']['percpu_usage']) result=round((float(cpu_total_usage)/float(cpu_system_uasge))*cpu_num*100.0,2)
+elif collect_item == 'mem_usage':
+result=new_result['memory_stats']['usage']
+result=float(result)/int(1024)/int(1024)
+elif collect_item == 'mem_limit':
+result=new_result['memory_stats']['limit']
+result=float(result)/int(1024)/int(1024)
+elif collect_item == 'mem_percent':
+mem_usage=new_result['memory_stats']['usage']
+mem_limit=new_result['memory_stats']['limit']
+result=round(float(mem_usage)/float(mem_limit)*100.0,2)
+elif collect_item == 'network_rx_bytes':
+network_check_command="""/usr/bin/docker exec %s cat /proc/net/dev|sed -n 3p|awk '{print $2,$10}'"""%container_name result=os.popen(network_check_command).read().split()[0]
+result=float(result)/int(1024)/int(1024)/int(1024)
+elif collect_item == 'network_tx_bytes':
+network_check_command="""/usr/bin/docker exec %s cat /proc/net/dev|sed -n 3p|awk '{print $2,$10}'"""%container_name result=os.popen(network_check_command).read().split()[1]
+result=float(result)/int(1024)/int(1024)/int(1024)
+return result
+if __name__ == "__main__":
+docker_client = Client(base_url='unix://var/run/docker.sock', version='1.17')
+container_name=sys.argv[1]
+collect_item=sys.argv[2]
+print check_container_stats(container_name,collect_item)
+6:该脚本会监控cpu_total_usage，cpu_system_usage，cpu_percent，mem_usage，mem_limit，mem_percent，network_rx_bytes，net work_tx_bytes
+其中cpu_percent cpu使用率和mem_percent内存使用率为百分比单位，其他均以M为单位 7:该脚本执行需要传入两个参数，argv[1]为第一个脚本输出的docker images，argv[2]为需要监控的状态参数，例如
+python docker_monitor.py rancher-agent mem_percent:监控rancher-agent的内存使用率 8:在服务器上执行有如下输出即为成功，单位为百分比%
+
+9:将此脚本部署在zabbix的monitor_scripts目录中，并chown zabbix:zabbix docker_monitor.py && chmod 755 docker_monitor.py授予zabbix执行权限
+
+四、zabbix设置
+1:找到本机zabbix配置文件zabbix_agentd.conf，在末尾加上如下两行 UserParameter=discovery_docker[*],/usr/local/zabbix-agentd/monitor_scripts/docker_low_discovery.sh $1 UserParameter=container_monitor[*],python /usr/local/zabbix-agentd/monitor_scripts/docker_monitor.py $1 $2
+2:systemctl restart zabbix_agentd restart，重启zabbix_agent使其生效 3:登录zabbix web界面配置自发现监控模板以及触发器。此处不再赘述。
+
+五、kube-state-metrics+cadvisor+node-exporter+prometheus+grafana+alertmanager监控方案
+该监控方案是目前比较通用的容器集群监控方案，所有组件通过deamonset部署在容器集群当中，做到全自动化监控，一次部署之后基本不需要再去关心。
+通过kube-state-metrics收集容器集群监控状态，通过cadvisor收集节点上container监控状态，通过node-exporter收集node节点的监控状态，通过prometheus
+存储所有组件收集的数据并提供数据接口，通过grafana所有监控数据的图形展示，通过alertmanager发送告警信息。grafana及alertmanager不部署在容器集群中。
+
+六、部署监控方案
+1：解压监控组件包
+      tar zxvf wifi-monitor.taz
+      cd zy-monitor
+      ps：所有监控组件的镜像地址需按照实际情况修改
+      ps：prometheus目录下的prometheus-configmap.yaml中API_SERVER_IP需按实际IP地址修改
+2：运行所有监控组件
+      kubectl apply -f namespace.yaml   --创建monitor单独命名空间
+      kubectl apply -f kube-state-metrics    --运行kube-state-metrics组件
+      kubectl apply -f node-cadvisor     --运行node-cadvisor组件
+      kubectl apply -f node-exporter     --运行node-exporter组件
+      kubectl  apply -f prometheus      --运行prometheus数据库组件
+3：查看组件安装状态
+      kubectl get pods -o wide -n monitoring
+      kubectl get svc -o wide -n monitoring
+
+可以看到prometheus通过nodeport方式将容器端口映射到30030，可以通过节点来进行访问，
+而其他组件只需要在容器集群内部通讯即可，并不需要暴露出任何端口到外部。
+
+七、设置grafana数据对接
+1：进入grafana，在configuration-data source界面点击add datasource，选择prometheus作为数据来源设置
+
+然后点击save-test保存即可
+2：为grafana安装kubernetes插件，需重载grafana才可生效
+3：点击kubernetes图标，选择+new cluster导入集群信息「容器集群kube-api的6443端口与grafana通讯需正常」
+      设置该组件需验证集群证书，可通过容器集群kube-config文件获取集群CA证书，客户端证书，客户端秘钥，
+      prometheus read需选择上一步创建的data source数据源。设置完后点击save即可。
+
+3：导入监控模板
+点击garafana的dashboards-manager-import，点击update.jaon file上传监控模板。或者paste json复制
+监控模板内容进去，然后点击load即可。监控模板分为cluster.json，Container.json，Deployments.json，
+Node.json，Pod.json。该文件放置在wifi-monitor.tgz监控组件包grafana目录下。
+
+
+
+八、grafana监控模板图形展示
+1：cluster图形展示
+
+2：deployment图形展示
+
+3：node图形展示
+
+4：pod图形展示
+
+5：container图形展示
+
+九、alertmanager告警策略
+alertmanager告警组件基本就是为了prometheus而生，它可以通过在prometheus中收集监控数据，并通过自定义设置好的
+告警策略yaml来完成最终的告警。具备高度的自由化
+
+
+# 4：手动二进制部署kubernetes集群
+# 5：自动化二进制部署kubernetes集群
+# 6：专区+混部混合云网络架构
