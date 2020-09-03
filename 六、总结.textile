@@ -1,3 +1,105 @@
-1：踩坑记录
-2：Namespace访问隔离与CGroup资源限制
-3：istio真的能上生产嘛？
+##1：踩坑记录
+一：node节点显示NotReady，Pod无法调度至该节点，日志报错显示Image garbage collection failed once
+原因：基本可以定义为，在该节点上有大量频繁的进行pod增加/删除操作，导致短时间内kubelet处理上限受到影响，
+            docker锁死镜像垃圾回收功能。
+处理：将该node节点上Pod调度到其他节点，重启该node节点docker
+预防：尽量不要将pod强制调度在某个node节点上，防止pods短时间内大量频繁伸缩操作。
+
+二、Docker容器服务内部时区时间为UTC时间，导致服务异常
+原因：容器系统无论是ubuntu，debian还是centos一般时区都为UTC时区
+处理：在容器启动过程中加上环境变量TZ="Asia/Shanghai"，存储卷加上映射主机目录/etc/localtime，容器目录/etc/localtime。
+预防：将该处理方式形成标准化模板，对应上所有一级基础镜像
+
+三、Node节点服务器异常down机后，调度至该节点上服务器无法立即自动迁移，会不断的尝试启动容器，数量无限堆积。导致接地notready，
+docker锁死，该节点无法继续正常提供服务。且调度至该节点上Pod必须手动迁移，极大影响业务。
+原因：kubernetes集群的tolerations机制，默认为5min
+处理：出现该状况立马将node节点从集群中移除，将pod手动调度至其他节点
+预防：在所有Pod部署时加入一下策略，将tolerations机制更改为2s即可。【该预防方案同时避免第一条踩坑记录问题】
+spec:
+    tolerations:
+    - key: "node.kubernetes.io/unreachable"
+        operator: "Exists"
+        effect: "NoExecute"
+        tolerationSeconds: 2
+    - key: "node.kubernetes.io/not-ready"
+        operator: "Exists"
+        effect: "NoExecute"
+        tolerationSeconds: 2
+
+四、某些服务可能需要中文编码支持，容器化之后会导致中文显示乱码
+原因：docker系统类镜像一般为最小化镜像，字符编码默认为英文编码
+处理：对系统类镜像做二次编译，二次编译过程中安装中文字符编码，重新biuld产生新镜像
+预防：以centos系统的docker镜像为例，在二次编译的dockerfile中加上如下过程：
+           RUN yum -y upgrade
+           RUN yum -y install kde-l10n-Chinese
+           RUN yum -y reinstall glibc-common
+           RUN localedef -c -f UTF-8 -i zh_CN zh_CN.utf8
+           RUN echo 'LANG="zh_CN.UTF-8"' > /etc/locale.conf
+           ENV LANG zh_CN.UTF-8
+           ENV LC_ALL zh_CN.UTF-8
+
+五、Node节点无缘无故DOWN掉，且内存以及CPU使用率并不高，错误显示kernel: runc:[1:CHILD] invoked oom-killer: gfp_mask=0xd0, order=0, oom_score_adj=-998
+原因：NODE节点内核版本在3.10，runc会概率性发生oom导致内核锁死的情况
+处理：触发内核锁死之后只能手动重启节点服务器，应提前做好pod的调度规则
+预防：尽快将NODE节点内核版本升级至4.x以上
+
+六、集群正常运行一年之后，突然node节点全部NotReady异常，容器服务无法正常调度，出现错误x509: certificate has expired or is not yet valid
+原因：计算节点在加入集群时会向master发送csr请求，master会下发一个client证书给到kubelet做验证，但是！这个证书过期时间不与服务端CA等证书一致，默认只有一年的有效期。
+处理：手动删除掉原下发客户端证书，重启kubelet重新发起csr请求，在master节点同意csr请求后会重新下发client证书，计算节点状态恢复正常
+预防：在kube-controller-manager服务加入启动参数--experimental-cluster-signing-duration=87600h0m0s，将客户端证书时间改为10年有效期「时间自定」
+
+
+##2：Namespace访问隔离与CGroup资源限制
+Namespace以及CGroup是容器技术中一个非常重要的组成，在Linux内核中，Namespace和CGroup是一个相辅相成的东西，Namespace主要是做访问隔离，
+CGroup主要是做资源限制。引用到两组概念之前，因为它们是实现容器的Libcontainer之间进程完全隔离，且资源能做到按需限制的前提。并且CGroup实际
+是Namespace下的一个资源隔离实现。
+
+什么是Namespace？：
+Namespace是将内核的全局资源做封装，使得每个Namespace都有一份独立的资源，因此不同的进程在各自的Namespace内对同一种资源的使用不会互相干扰。实际上，Linux内核实现namespace的主要目的就是为了实现轻量级虚拟化（容器）服务。在同一个namespace下的进程可以感知彼此的变化，而对外界的进程一无所知。这样就可以让容器中的进程产生错觉，仿佛自己置身于一个独立的系统环境中，以此达到独立和隔离的目的。
+这样的解释可能不清楚，举个例子，执行sethostname这个系统调用时，可以改变系统的主机名，这个主机名就是一个内核的全局资源。内核通过实现UTS Namespace，可以将不同的进程分隔在不同的UTS Namespace中，在某个Namespace修改主机名时，另一个Namespace的主机名还是保持不变。
+目前Linux内核总共实现了7种Namespace：
+Mount：隔离文件系统挂载点。每个容器能看到不同的文件系统层次结构。
+UTS：隔离主机名和域名。
+PID：隔离进程ID。
+Network：隔离网络资源。
+User：隔离用户ID和组ID。
+IPC：隔离System V IPC和POSIX消息队列。
+CGroup：隔离系统例cpu、memory、blkio资源。
+各个Namespace介绍：
+第一个是 mout namespace。mout namespace 就是保证容器看到的文件系统的视图，是容器镜像提供的一个文件系统，也就是说它看不见宿主机上的其他文件，除了通过 -v 参数 bound 的那种模式，是可以把宿主机上面的一些目录和文件，让它在容器里面可见的；
+第二个是 uts namespace，这个 namespace 主要是隔离了 hostname 和 domain；
+第三个是 pid namespace，这个 namespace 是保证了容器的 init 进程是以 1 号进程来启动的；
+第四个是网络 namespace，除了容器用 host 网络这种模式之外，其他所有的网络模式都有一个自己的 network namespace 的文件；
+第五个是 user namespace，这个 namespace 是控制用户 UID 和 GID 在容器内部和宿主机上的一个映射，不过这个 namespace 用的比较少；
+第六个是 IPC namespace，这个 namespace 是控制了进程兼通信的一些东西，比方说信号量；
+第七个是 cgroup namespace，用 cgroup namespace 带来的一个好处是容器中看到的 cgroup 视图是以根的形式来呈现的，这样的话就和宿主机上面进程看到的 cgroup namespace 的一个视图方式是相同的；另外一个好处是让容器内部使用 cgroup 会变得更安全。
+
+为什么会用到CGroup：
+虽然 Namespace 提供的隔离机制有很多，但实际上我们操作的一些资源仍然是全局的，并且基本上是没有什么限制的，如：内存，CPU，硬盘等。一些在已经「隔离」了的进程中做的操作还是会影响到其他进程的。
+所以，Linux 在内核中以文件系统的形式为我们实现了一种资源隔离的机制：Linux CGroup，位于 /sys/fs/cgroup 目录 。它用来限制，控制一个进程群组的资源。工作方式类似于：先对计算机的某个资源设置了一些限制规则，如只能使用 CPU 的20%。然后，如果我们想一些进程去遵守这个使用 CPU 资源的限制的话，就将它加入到这个规则所绑定的进程组中，之后，相应的限制就会对其生效。
+关于CGroup：
+cgroup 主要是做资源限制的
+Cgroups的设计比较简单粗暴，就是一个子系统目录加上一组资源限制文件的组合。Docker等容器项目来说就是在各个子系统下，为每个容器创建一个控制组（就是新建个目录），然后启动容器进程后，把容器进程的PID写入对应控制组的tasks文件中就可以了。
+控制组 (Control Group)
+一个控制组包含多个进程，而资源的限制也是定义在控制组上的。若一个进程加入到某一个控制组，则自动会受到定义在这个控制组上面的限制规则的影响。
+层级
+一个子系统下面的控制组，可以进行嵌套，最终形成一个树形的结构。子节点控制组会继承父节点控制组上对于资源的限制规则。若在子节点的控制组重定义了和父节点中相同资源的规则，则会发生覆盖（子覆盖父）
+在/sys/fs/cgroup/cpu目录下创建container文件夹，系统自动创建了一堆资源限制文件。这个目录就成为一个“控制组”。sys/fs/cgroup 目录下的项目就是目前操作系统提供的全部子系统。
+
+
+常用到的CGroup：
+第一个是 CPU，CPU 一般会去设置 cpu share 和 cupset，控制 CPU 的使用率；
+第二个是 memory，是控制进程内存的使用量；
+第三个 device ，device 控制了你可以在容器中看到的 device 设备；
+第四个 freezer。它和第三个 cgroup（device）都是为了安全的。当你停止容器的时候，freezer 会把当前的进程全部都写入 cgroup，然后把所有的进程都冻结掉，这样做的目的是：防止你在停止的时候，有进程会去做 fork。这样的话就相当于防止进程逃逸到宿主机上面去，是为安全考虑；
+第五个是 blkio，blkio 主要是限制容器用到的磁盘的一些 IOPS 还有 bps 的速率限制。因为 cgroup 不唯一的话，blkio 只能限制同步 io，docker io 是没办法限制的；
+第六个是 pid cgroup，pid cgroup 限制的是容器里面可以用到的最大进程数量。
+
+CGroup的优缺点及容器创建：
+一个完成的容器可以等于=CGroup+Namespace+rootfs+runC+runtime组成。在kubernetes中，比如我们给Pod设置了资源的Request个LImit，然后通过kubenet下发给到Docker，
+最终到了操作系统这里，还是通过runtime使用CGroup来在/sys/fs/cgroup下创建了一个资源控制组来实现的。namespaces访问隔离技术其实早在linux2.6的时候就开始逐步成型，而CGroup Namespace则是在
+Linux内核4.x才开始被正式引入，这也是为何我们不管专区还是混部环境必须要求内核版本在4.x以上。随着容器技术在如今互联网下的大规模应用，namespaces被越来越重视并挖掘。如我们要查看一个进程的
+namespace则可以ls /proc/$pid/ns，这样就可以看到当前所属进程的所有Namespace信息。Linux 提供了多个 API 用来操作 namespace，它们是 clone()、setns() 和 unshare() 函数，
+待做进一步的内核挖掘。
+但CGroup也有缺点，第一就是/proc文件系统的问题，/proc存储的是内核运行状态的一系列特殊文件，用户可以访问这些文件查看当前运行的进程的状态，比如CPU使用情况，内存使用情况，这些是top的主要数据来源。但是/proc不了解Cgroups的存在，就是容器里面读取的CPU核数，内存状态其实是宿主机的。要解决这个问题或许可以尝试一下lxcfs解决方案。
+第二就是CGroup的资源限制其实并不是绝对符合资源限制比例，例如， A Pod给8核CPU，在持续打满压力的情况下，top 里观察 cpu 占用比，按 s 把刷新频率调整为0.1s，可以看到经常超过限制的8核这个百分比 。但是长时间看，均值会在8核这个限制数上。所以按照CGroup这个资源隔离性来看，对于那些对CPU特别敏感的领域显然不适用，但是在大部分微服务场景之下还是符合的。
