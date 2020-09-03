@@ -1,5 +1,310 @@
 1：容器镜像分层分类汇总
+为了对镜像做出更好的管理，基于这个理念我们将镜像分成了三个层次，一层基础镜像：为各个操作系统及版本的镜像，在该镜像内安装需要的软件包及命令工具。二层应用镜像：基于一层基础镜像之上部署各个环境，例如JDK，GOlang，tomcat等等。三层服务镜像，这是最终在K8s中run起来的镜像，基于二层应用镜像之上通过CI/CD创建出来。
+
 2：业务模块容器化接入规范
-3：分层镜像制作标准
-4：容器应用入网标准
-5：CI/CD
+对每个接入容器的模块做出细致化的详解，以便于更高效的接入以及管理。
+业务接入&业务细分
+编程语言&版本
+编译环境&过程
+编译结果
+服务间调用及依赖
+软件依赖
+操作系统依赖
+环境变量
+代码运行路径
+日志&数据存放路径
+业务启动命令
+业务监听端口
+业务探测接口
+业务共享资源
+业务使用资源
+业务特殊配置
+业务出入网需求
+业务启动结果
+业务模块功能
+内网负载地址
+
+3：容器应用入网标准
+一、容器集群通讯核心对象资源：Service！
+Sservice是Kubernetes最核心的概念，通过创建Service，可以为一组具有相同功能的容器应用提供一个统一的入口地址，
+并且将请求负载分发到后端的各个容器应用上。
+Service定义了Pod的逻辑集合和访问该集合的策略，是真实服务的抽象。Service提供了一个统一的服务访问入口以及服务代理和发现机制，
+用户不需要了解后台Pod是如何运行。只需要将一组跑同一服务的pod池化成一个service，k8s集群会自动给这个service分配整个集群唯一ip
+和端口号（这个端口号自己在yaml文件中定义），一个service定义了访问pod的方式，就像单个固定的IP地址和与其相对应的DNS名之间的关系。
+Service其实就是我们经常提起的微服务架构中的一个"微服务"，每个微服务后端负载均衡多个业务pod，由版本控制（deployment）控制pod数量，
+保证服务的高可靠性与冗余性。最终我们的系统由多个提供不同业务能力而又彼此独立的微服务单元所组成，服务之间通过TCP/IP（k8s集群分配的整个集群唯一的）
+进行通信，从而形成了我们强大而又灵活的弹性网络，拥有了强大的分布式能力、弹性扩展能力、容错能力。
+并且在Service对于Pod的入口负载，还提供了nodeport、hostport、loadblancer、targeport等等对象属性资源。
+
+二、NodePort
+外部流量访问k8s集群中service入口的一种方式，即nodeIP:nodePort是提供给外部流量，通过将容器服务端口映射到节点中实现。
+访问k8s集群中service的入口。比如外部用户要访问k8s集群中的一个Web应用，那么我们可以配置对应service的type=NodePort，
+nodePort=30001，此时集群中所有计算节点都将映射这个30001端口，所有节点都能通过节点ip:port来访问这个web应用。
+其他用户就可以通过浏览器http://node:30001访问到该web服务。而数据库等服务可能不需要被外界访问，
+只需被内部服务访问即可，那么我们就不必设置service的NodePort
+apiVersion: v1
+kind: Service
+metadata:
+  name: gwj-1
+  namespace: default
+  labels:
+    app: gwj-1
+spec:
+  selector:
+    app: gwj-1
+  type: NodePort
+  ports:
+  - port: 5555
+    targetPort: 5555
+    nodePort: 9999
+
+
+三、Port
+k8s集群内部服务之间访问service的入口。即clusterIP:port是service暴露在clusterIP上的端口，此端口不能对外提供服务，只限于在
+容器集群内部pod与pod之间相互访问时使用的通讯端口
+apiVersion: v1
+kind: Service
+metadata:
+  name: gwj-1
+  namespace: default
+  labels:
+    app: gwj-1
+spec:
+  selector:
+    app: gwj-1
+  ports:
+  - port: 5555
+
+
+四、Targetport
+容器的端口（最终的流量端口）。targetPort是pod上的端口，从port和nodePort上来的流量，
+经过kube-proxy流入到后端pod的targetPort上，最后进入容器
+apiVersion: v1
+kind: Service
+metadata:
+  name: gwj-1
+  namespace: default
+  labels:
+    app: gwj-1
+spec:
+  selector:
+    app: gwj-1
+  ports:
+  - port: 5555
+    targetPort: 5555
+
+
+五、HostPort
+这是一种直接定义Pod网络的方式，类似于Nodeport的方式，但是又不同于Nodeport的全局对象。hostPort是直接将容器的端口
+与所调度的节点上的端口路由，这样用户就可以通过宿主机的IP加上来访问Pod了。这样做有个缺点，因为Pod重新调度的时候该
+Pod被调度到的宿主机可能会变动，这样就变化了，用户必须自己维护一个Pod与所在宿主机的对应关系。使用了 hostPort 的容器
+只能调度到端口不冲突的 Node 上，除非有必要（比如运行一些系统级的 daemon 服务），不建议使用端口映射功能。如果需要对外
+暴露服务，不建议直接使用hostport。
+apiVersion: v1
+kind: Service
+metadata:
+  name: gwj-1
+  namespace: default
+  labels:
+    app: gwj-1
+spec:
+  selector:
+    app: gwj-1
+  type: hostPort
+  ports:
+  - port: 5555
+    targetPort: 5555
+    hostport: 9999
+
+
+六、Loadblancer
+Loadblancer与Nodeport类似，loadblancer作用在七层，nodeport作用在四层，因此在广泛的使用中loadblancer比nodeport更宽泛。
+使用此种方式负载容器端口，它会在0-65535中随机选取一个端口作为映射端口，从而通过所有node节点ip:port访问到容器应用中。
+所有通往你指定的端口的流量都会被转发到对应的服务。它没有过滤条件，没有路由等。这意味着你几乎可以发送任何种类的流量到该服务，
+像 HTTP，TCP，UDP，Websocket，gRPC 或其它任意种类。
+apiVersion: v1
+kind: Service
+metadata:
+  name: gwj-1
+  namespace: default
+  labels:
+    app: gwj-1
+spec:
+  selector:
+    app: gwj-1
+  type: LoadBalancer
+  ports:
+  - port: 5555
+    protocol: TCP
+    targetPort: 5555
+
+
+七、Ingress
+有别于以上所有例子，Ingress 事实上不是一种服务类型。相反，它处于多个服务的前端，扮演着“智能路由”或者集群入口的角色。
+要想使用它，必须首先在集群中启动inregss-contraller，或者traffic应用。你可以用 Ingress 来做许多不同的事情，各种不同类型的
+Ingress 控制器也有不同的能力。例如，你可以将任何发往域名 foo.yourdomain.com 的流量转到 foo 服务，将路径 yourdomain.com/bar/path
+的流量转到 bar 服务
+
+且ingress也区别上述对象的创建过程，它需要有单独的api接口，单独的yaml编排，并不属于Service的对象资源，它是一个和Service对等
+的集群对象资源，例如下述yaml：
+apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+name: my-ingress
+spec:
+backend:
+serviceName: other
+servicePort: 8080
+rules:
+- host: foo.mydomain.com
+http:
+  paths:
+  - backend:
+    serviceName: foo
+    servicePort: 8080
+- host: mydomain.com
+http:
+  paths:
+  - path: /bar/*
+  backend:
+    serviceName: bar
+    servicePort: 8080
+
+
+4：CI/CD
+这一步决定了产品线接入容器化的最终效果，基于此我们创建了一份通用的deployment资源对象的yaml模板，在现有发布平台之上创建了一个web页面用来完善该yaml模板的各个参数功能，并且将Dcokerfile可视化，开发人员只需要按照Dockerfile模板填入相应的命令以及路径就可以形成一份完整的Dockefile进行Build。Build完产生的三层镜像即可被传入yaml模板中形成一份完整的deployment模板。并且我们使用GOlang作为后端语言写了一系列对接k8s的接口，通过发布平台调用接口即可完成模块的容器化首次部署，更新，回滚，删除，登入等等功能。
+apiVersion: v1                 ##service统一接口
+kind: Service
+metadata:
+  labels:
+    app: ilxshow-kankeigreen   ##deployment名称，与Pod名称相同，对应ops模块名「需可选」
+  name: ilxshow-kankeigreen
+  namespace: default           ##命名空间名称，对应ops产品名「需可选」
+spec:
+  selector:
+    app: ilxshow-kankeigreen   ##标签寻找，与Pod名称相同，对应ops模块名「需可选」
+  type: NodePort               ##端口映射模式，默认即可
+  ports:
+  - port: 5555                 ##Pod的service监听「容器监听端口」
+    targetPort: 5555
+    nodePort: 15555            ##Pod的service监听「节点监听端口」
+---
+apiVersion: apps/v1beta2       ##接口统一为v1beta2
+kind: Deployment               ##资源对象为Deployment
+metadata:
+  name: ilxshow-kankeigreen    ##deployment名称，与Pod名称相同，对应ops模块名「需可选」
+  namespace: default           ##命名空间名称，对应ops产品名「需可选」
+spec:
+  replicas: 1                  ##默认起一个pod「需可选」    1
+  selector:
+    matchLabels:
+      app: ilxshow-kankeigreen ##与Deploymen名称相同即可「需可选」
+  strategy:
+    rollingUpdate:             ##默认策略即可
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+         app: ilxshow-kankeigreen    ##与Deploymen名称相同即可「需可选」
+    spec:
+      affinity:                      ##标签选择，「需可选，可添加」       2
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - preference:
+              matchExpressions:
+              - key: env
+                operator: In
+                values:
+                - prod
+              - key: wf
+                operator: NotIn
+                values:
+                - preprod
+              - key: env
+                operator: NotIn
+                values:
+                - test
+      containers:
+      - env:                         ##环境变量，「需可选，可添加」
+        - name: TZ
+          value: Asia/Shanghai
+        image: harbor.internal.zenmen.com/ilxshow/ilxshow-kankeigreen-prod:ilxshow_kankeigreen_v1.0.19.20200704_R_1   ##镜像地址「需可选」
+        imagePullPolicy: Always
+        lifecycle:
+          postStart:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - touch /tmp/$xxx   ##pod启动后shell操作，需从ops传入变量，「需从该字段开始可选」   3
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - rm -rf /tmp/$xxx                          ##pod退出前shell操作，需从ops传入变量「需从该字段开始可选」
+        name: ilxshow-kankeigreen      ##Pod名称，与Deployment名称相同「需可选」
+        ports:                         ##容器内部监听端口及端口协议，「如无service选项则不需要」
+        -  containerPort: 5555       
+           protocol: TCP
+        resources:                     ##资源限制，默认6c12g「需可选」
+          limits:
+            cpu: "6"
+            memory: 12Gi
+        securityContext:               ##资源策略，默认即可    4
+          allowPrivilegeEscalation: false
+          capabilities: {}
+          privileged: false
+          readOnlyRootFilesystem: false
+          runAsNonRoot: false
+        stdin: true
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        tty: true
+        volumeMounts:                 ##卷内挂载，「需可选，可添加」    5
+        - mountPath: /etc/localtime
+          name: vol1
+          subPath:                    ##需可选
+#        - mountPath: /data/secret
+#          name: vol2
+#          subPath:                   ##需可选
+#        - mountPath: /data/configmap
+#          name: vol3
+#          subPath:                   ##需可选
+#        - mountPath: /data/logs
+#          name: vol4
+#          subPath:                   ##需可选
+      dnsPolicy: ClusterFirst         ##安全策略，默认即可
+      imagePullSecrets:
+      - name: registry
+      restartPolicy: Always
+      tolerations:
+      - effect: NoExecute
+        key: node.kubernetes.io/unreachable
+        operator: Exists
+        tolerationSeconds: 2
+      - effect: NoExecute
+        key: node.kubernetes.io/not-ready
+        operator: Exists
+        tolerationSeconds: 2
+      volumes:                      ##卷外挂载，且类型需有hostpath、persistentVolumeClaim、ConfigMap、Secret四种，按如下格式。「需可选，可添加」  5
+      - hostPath:
+          path: /etc/localtime
+        name: vol1
+#      - name: vol2
+#        secret:
+#          defaultMode: 256
+#          optional: false
+#          secretName: test-key
+#      - configMap:
+#          defaultMode: 256
+#          name: test-conf
+#          optional: false
+#        name: vol3
+#      - name: vol4
+#      #        persistentVolumeClaim:
+#      #          claimName: ilxshow-logs-prod
+#
+#
