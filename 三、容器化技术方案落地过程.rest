@@ -441,5 +441,815 @@ alertmanager告警组件基本就是为了prometheus而生，它可以通过在p
 
 
 # 4：手动二进制部署kubernetes集群
+节点数：4，master及node节点均作为计算节点使用
+节点IP：10.2.23.137、10.2.23.31、10.2.23.159、10.2.23.158
+master&etcd集群：10.2.23.137、10.2.23.31、10.2.23.159
+node节点：10.2.23.158
+软件包列表：
+cfssl.tgz
+cni.tgz
+docker-bin.tgz
+etcd-v3.2.18-linux-amd64.tar.gz
+kubernetes-master.tgz
+kubernetes-node.tgz
+
+一、宿主机系统初始化，安装Docker【所有节点执行】
+1：导入docker二进制文件至系统执行目录
+      tar zxvf docker-bin.tgz -C /usr/bin
+      chmod +x /usr/bin/docker*
+2：创建docker deamon文件
+      mkdir -p /etc/docke
+      vim /etc/docker/daemon.json
+            {
+                  "registry-mirrors": ["https://rs2igm2p.mirror.aliyuncs.com"],
+                  "insecure-registries": ["harbor.internal.zenmen.com"],
+                  "max-concurrent-downloads": 20,
+                  "live-restore": true,
+                  "max-concurrent-uploads": 10,
+                  "debug": true,
+                  "data-root": "/data/k8s/docker/data",
+                  "exec-root": "/data/k8s/docker/exec",
+                  "log-opts": {
+                 "max-size": "100m",
+                 "max-file": "5"
+                 }
+            }
+3：创建进程service文件
+      vim /etc/systemd/system/docker.service
+            [Unit]
+            Description=Docker Application Container Engine
+            Documentation=https://docs.docker.com
+            After=network-online.target firewalld.service
+            Wants=network-online.target
+            [Service]
+            Type=notify
+            ExecStart=/usr/bin/dockerd -H unix:///var/run/docker.sock -H 0.0.0.0:2375
+            ExecReload=/bin/kill -s HUP $MAINPID
+            LimitNOFILE=infinity
+            LimitNPROC=infinity
+            TimeoutStartSec=0
+            Delegate=yes
+            KillMode=process
+            Restart=on-failure
+            StartLimitBurst=3
+            StartLimitInterval=60s
+            [Install]
+            WantedBy=multi-user.target
+4：创建docker0虚拟网桥
+      ip link add name docker0 type bridge
+      ip addr add dev docker0 172.17.0.1/16
+5：启动docker服务
+      systemctl enable docker.service
+      systemctl daemon-reload
+      systemctl start docker.service
+6：配置系统内核参数并准备系统部署目录
+      mkdir -p /opt/kubernetes/{cfg,bin,ssl.log}
+      vim /etc/sysctl.conf            
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-arptables = 1
+   sysctl -p
+
+
+
+二、制作CA证书【单master:10.2.23.137节点执行，集中下发】
+1：部署cfssl工具
+      tar zxvf cfssl.tgz -C /usr/bin
+      chmox +x /usr/bin/cfssl*
+2：初始化cfssl
+      mkdir /usr/local/src/ssl & cd /usr/local/src/ssl
+      cfssl print-defaults config > config.json
+      cfssl print-defaults csr > csr.json
+3：创建生成CA文件的JSON
+      vim ca-config.json        
+{
+  "signing": {
+    "default": {
+      "expiry": "87600h"
+    },
+    "profiles": {
+      "kubernetes": {
+        "usages": [
+            "signing",
+            "key encipherment",
+            "server auth",
+            "client auth"
+        ],
+        "expiry": "87600h"
+      }
+    }
+  }
+}
+4：创建生成CA证书请求的CSR-JSON文件
+   vim ca-csr.json
+{
+  "CN": "kubernetes",
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "k8s",
+      "OU": "System"
+    }
+  ]
+}
+5：生成CA证书和秘钥
+   cfssl gencert -initca ca-csr.json | cfssljson -bare ca
+6：分发证书
+   cp ca.csr ca.pem ca-key.pem ca-config.json /opt/kubernetes/ssl
+   scp ca.csr ca.pem ca-key.pem ca-config.json 10.2.23.31:opt/kubernetes/ssl
+   scp ca.csr ca.pem ca-key.pem ca-config.json 10.2.23.159:opt/kubernetes/ssl
+   scp ca.csr ca.pem ca-key.pem ca-config.json 10.2.23.158:opt/kubernetes/ssl
+
+
+
+三、部署ETCD集群【ETCD:10.2.23.137节点执行，集中下发】
+1：准备ETCD软件包
+      tar zxvf etcd-v3.2.18-linux-amd64.tar.gz & cd etcd-v3.2.18-linux-amd64
+      cp etcd etcdctl /opt/kubernetes/bin
+      scp etcd etcdctl 10.2.23.31:/opt/kubernetes/bin
+      scp etcd etcdctl 10.2.23.159:/opt/kubernetes/bin
+2：创建ETCD证书签名请求
+      vim etcd-csr.json
+{
+  "CN": "etcd",
+  "hosts": [
+    "127.0.0.1",
+    "10.2.23.137",
+    "10.2.23.31",
+    "10.2.23.159"
+  ],
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "k8s",
+      "OU": "System"
+    }
+  ]
+}
+3：生成ETCD证书和私钥
+   cfssl gencert -ca=/opt/kubernetes/ssl/ca.pem \
+   -ca-key=/opt/kubernetes/ssl/ca-key.pem \
+   -config=/opt/kubernetes/ssl/ca-config.json \
+   -profile=kubernetes etcd-csr.json | cfssljson -bare etcd
+4：分发证书至ETCD节点
+   cp etcd*.pem /opt/kuernetes/ssl
+   scp etcd*.pem 10.2.23.31:/opt/kubernetes/ssl
+   scp etcd*.pem 10.2.23.159:/opt/kubernetes/ssl
+5：设置ETCD配置文件并下发
+   vim /opt/kubernetes/cfg/etcd.conf
+      # [member]
+      ETCD_NAME="etcd-node1"
+      ETCD_DATA_DIR="/var/lib/etcd/default.etcd"
+      #ETCD_SNAPSHOT_COUNTER="10000"
+      #ETCD_HEARTBEAT_INTERVAL="100"
+      #ETCD_ELECTION_TIMEOUT="1000"
+      ETCD_LISTEN_PEER_URLS="http://10.2.23.137:2380"
+      ETCD_LISTEN_CLIENT_URLS="http://10.2.23.137:2379,http://127.0.0.1:2379"
+      #ETCD_MAX_SNAPSHOTS="5"
+      #ETCD_MAX_WALS="5"
+      #ETCD_CORS=""
+      #
+      #[cluster]
+      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://10.2.23.137:2380"
+      # if you use different ETCD_NAME (e.g. test),
+      # set ETCD_INITIAL_CLUSTER value for this name, i.e. "test=http://..."
+      ETCD_INITIAL_CLUSTER="etcd-node1=http://10.2.23.137:2380,etcd-node2=http://10.2.23.31:2380,etcd-node3=http://10.2.23.159:2380"
+      ETCD_INITIAL_CLUSTER_STATE="new"
+      ETCD_INITIAL_CLUSTER_TOKEN="k8s-etcd-cluster"
+      ETCD_ADVERTISE_CLIENT_URLS="http://10.2.23.137:2379"
+      #ETCD_DISCOVERY=""
+      #ETCD_DISCOVERY_SRV=""
+      #ETCD_DISCOVERY_FALLBACK="proxy"
+      #ETCD_DISCOVERY_PROXY=""
+      #
+      #[proxy]
+      #ETCD_PROXY="off"
+      #
+      #[security]
+      CLIENT_CERT_AUTH="true"
+      ETCD_CA_FILE="/opt/kubernetes/ssl/ca.pem"
+      ETCD_CERT_FILE="/opt/kubernetes/ssl/etcd.pem"
+      ETCD_KEY_FILE="/opt/kubernetes/ssl/etcd-key.pem"
+      PEER_CLIENT_CERT_AUTH="true"
+      ETCD_PEER_CA_FILE="/opt/kubernetes/ssl/ca.pem"
+      ETCD_PEER_CERT_FILE="/opt/kubernetes/ssl/etcd.pem"
+      ETCD_PEER_KEY_FILE="/opt/kubernetes/ssl/etcd-key.pem"
+   scp /opt/kubernetes/cfg/etcd.conf 10.2.23.31:/opt/kubernetes/cfg
+   scp /opt/kubernetes/cfg/etcd.conf 10.2.23.159:/opt/kubernetes/cfg
+6：创建ETCD系统服务
+   vim /etc/systemd/system/etcd.service
+      [Unit]
+      Description=Etcd Server
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/var/lib/etcd
+      EnvironmentFile=-/opt/kubernetes/cfg/etcd.conf
+      # set GOMAXPROCS to number of processors
+      ExecStart=/bin/bash -c "GOMAXPROCS=$(nproc) /opt/kubernetes/bin/etcd"
+      Type=notify
+
+      [Install]
+      WantedBy=multi-user.target
+   scp /etc/systemd/system/etcd.service 10.2.23.31:/etc/systemd/system
+   scp /etc/systemd/system/etcd.service 10.2.23.159:/etc/systemd/system
+7：记载系统服务【所有ETCD节点执行】
+   mkdir /var/lib/etcd
+   systemctl daemon-reload
+   systemctl enable etcd
+   systemctl start etcd
+   systemctl status etcd
+8：验证集群【随意ETCD节点验证】
+   etcdctl --endpoints=https://10.2.23.137:2379 \
+   --ca-file=/opt/kubernetes/ssl/ca.pem \
+   --cert-file=/opt/kubernetes/ssl/etcd.pem \
+   --key-file=/opt/kubernetes/ssl/etcd-key.pem cluster-health
+
+
+
+四、master节点部署【单master:10.2.23.137节点执行，集中下发】
+1：准备软件包
+tar zxvf kubernetes-master.tgz -C /usr/local/src/kubernetes
+cd /usr/local/src/kubernetes/
+cp server/bin/{kube-apiserver,kube-controller-manager,kube-scheduler,kubectl} /opt/kubernetes/bin
+scp server/bin/{kube-apiserver,kube-controller-manager,kube-scheduler,kubectl} 10.2.23.31:/opt/kubernetes/bin
+scp server/bin/{kube-apiserver,kube-controller-manager,kube-scheduler,kubectl} 10.2.23.159:/opt/kubernetes/bin
+2：创建生成CSR的JSON
+vim kubernetes-csr.json
+{
+  "CN": "kubernetes",
+  "hosts": [
+    "127.0.0.1",
+    "10.2.23.137",
+    "10.2.23.31",
+    "10.2.23.159",
+    "10.201.0.1",
+    "kubernetes",
+    "kubernetes.default",
+    "kubernetes.default.svc",
+    "kubernetes.default.svc.cluster",
+    "kubernetes.default.svc.cluster.local"
+  ],
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "k8s",
+      "OU": "System"
+    }
+  ]
+}
+3：生成kubernetes证书和私钥并下发
+   cfssl gencert -ca=/opt/kubernetes/ssl/ca.pem \
+      -ca-key=/opt/kubernetes/ssl/ca-key.pem \
+      -config=/opt/kubernetes/ssl/ca-config.json \
+      -profile=kubernetes kubernetes-csr.json | cfssljson -bare kubernetes
+   cp kubernetes*.pem /opt/kubernetes/ssl
+   scp kubernetes*.pem 10.2.23.31:/opt/kubernetes/ssl
+   scp kubernetes*.pem 10.2.23.159:/opt/kubernetes/ssl
+4：创建kube-apiserver使用客户端token
+   head -c 16 /dev/urandom | od -An -t x | tr -d ' '
+      b899cb9d91ae7a1a391899f48bff6c27
+   vim /opt/kubernetes/ssl/bootstrap-token.csv
+      b899cb9d91ae7a1a391899f48bff6c27,kubelet-bootstrap,10001,"system:kubelet-bootstrap"
+5：创建基础用户名/密码认证配置
+   vim /opt/kubernetes/ssl/basic-auth.csv
+      admin,admin,1
+      readonly,readonly,2
+6：部署kubernetes-API-server并下发执行【所有master节点执行】
+   vim /etc/systemd/system/kube-apiserver.service
+            [Unit]
+            Description=Kubernetes API Server
+            Documentation=https://github.com/GoogleCloudPlatform/kubernetes
+            After=network.target
+
+           [Service]
+           ExecStart=/opt/kubernetes/bin/kube-apiserver \
+           --admission-control=NamespaceLifecycle,LimitRanger,ServiceAccount,DefaultStorageClass,ResourceQuota,NodeRestriction \
+           --bind-address=10.2.23.137 \
+           --insecure-bind-address=127.0.0.1 \
+           --authorization-mode=Node,RBAC \
+           --runtime-config=rbac.authorization.k8s.io/v1 \
+           --kubelet-https=true \
+           --anonymous-auth=false \
+           --basic-auth-file=/opt/kubernetes/ssl/basic-auth.csv \
+           --enable-bootstrap-token-auth \
+           --token-auth-file=/opt/kubernetes/ssl/bootstrap-token.csv \
+           --service-cluster-ip-range=10.201.0.0/16 \
+           --service-node-port-range=0-65535 \
+           --tls-cert-file=/opt/kubernetes/ssl/kubernetes.pem \
+           --tls-private-key-file=/opt/kubernetes/ssl/kubernetes-key.pem \
+           --client-ca-file=/opt/kubernetes/ssl/ca.pem \
+           --service-account-key-file=/opt/kubernetes/ssl/ca-key.pem \
+           --etcd-servers=http://10.2.23.137:2379,http://10.2.23.31:2379,http://10.2.23.159:2379 \
+           --enable-swagger-ui=true \
+           --allow-privileged=true \
+           --audit-log-maxage=30 \
+           --audit-log-maxbackup=3 \
+           --audit-log-maxsize=100 \
+           --audit-log-path=/opt/kubernetes/log/api-audit.log \
+           --event-ttl=1h \
+           --v=2 \
+           --logtostderr=false \
+           --log-dir=/opt/kubernetes/log
+           Restart=on-failure
+           RestartSec=5
+           Type=notify
+           LimitNOFILE=65536
+
+           [Install]
+           WantedBy=multi-user.target
+   scp /etc/systemd/system/kube-apiserver.service 10.2.23.31:/etc/systemd/system/
+   scp /etc/systemd/system/kube-apiserver.service 10.2.23.159:/etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable kube-apiserver
+   systemctl start kube-apiserver
+7：部署controller-manager服务并下发执行【所有master节点执行】
+      vim /etc/systemd/system/kube-controller-manager.service    
+            [Unit]
+            Description=Kubernetes Controller Manager
+            Documentation=https://github.com/GoogleCloudPlatform/kubernetes
+            [Service]
+            ExecStart=/opt/kubernetes/bin/kube-controller-manager \
+            --address=127.0.0.1 \
+            --master=http://127.0.0.1:8080 \
+            --allocate-node-cidrs=true \
+            --service-cluster-ip-range=10.201.0.0/16 \
+            --cluster-cidr=10.200.0.0/16 \
+            --cluster-name=kubernetes \
+            --node-monitor-grace-period=5s \
+            --node-monitor-period=2s \
+            --pod-eviction-timeout=5s \
+            --cluster-signing-cert-file=/opt/kubernetes/ssl/ca.pem \
+            --cluster-signing-key-file=/opt/kubernetes/ssl/ca-key.pem \
+            --service-account-private-key-file=/opt/kubernetes/ssl/ca-key.pem \
+            --root-ca-file=/opt/kubernetes/ssl/ca.pem \
+            --leader-elect=true \
+            --v=2 \
+            --logtostderr=false \
+           --log-dir=/opt/kubernetes/log
+          Restart=on-failure
+          RestartSec=5
+         [Install]
+         WantedBy=multi-user.target
+   scp /etc/systemd/system/kube-controller-manager.service 10.2.23.31:/etc/systemd/system/
+   scp /etc/systemd/system/kube-controller-manager.service 10.2.23.159:/etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable kube-controller-manager.service
+   systemctl start kube-controller-manager.service
+8：部署scheduler服务并下发执行【所有master节点执行】
+      vim /etc/systemd/system/kube-scheduler.service     
+            [Unit]
+            Description=Kubernetes Scheduler
+            Documentation=https://github.com/GoogleCloudPlatform/kubernetes
+            [Service]
+            ExecStart=/opt/kubernetes/bin/kube-scheduler \
+            --address=127.0.0.1 \
+            --master=http://127.0.0.1:8080 \
+            --leader-elect=true \
+            --v=2 \
+            --logtostderr=false \
+            --log-dir=/opt/kubernetes/log
+           Restart=on-failure
+           RestartSec=5
+           [Install]
+           WantedBy=multi-user.target  
+    scp /etc/systemd/system/kube-scheduler.service 10.2.23.31:/etc/systemd/system/
+    scp /etc/systemd/system/kube-scheduler.service 10.2.23.159:/etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable kube-scheduler.service
+    systemctl start kube-scheduler.service
+9：创建admin证书签名请求
+      cd /usr/local/src/ssl
+      vim admin-csr.json
+{
+  "CN": "admin",
+  "hosts": [],
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "system:masters",
+      "OU": "System"
+    }
+  ]
+}
+10：生成admin证书和私钥
+   cfssl gencert -ca=/opt/kubernetes/ssl/ca.pem \
+      -ca-key=/opt/kubernetes/ssl/ca-key.pem \
+      -config=/opt/kubernetes/ssl/ca-config.json \
+      -profile=kubernetes admin-csr.json | cfssljson -bare admin
+   mv admin*.pem /opt/kubernetes/ssl/
+11：设置集群参数
+   kubectl config set-cluster kubernetes \
+      --certificate-authority=/opt/kubernetes/ssl/ca.pem \
+      --embed-certs=true \
+      --server=https://10.2.23.137:6443
+12：设置客户端认证参数
+   kubectl config set-credentials admin \
+      --client-certificate=/opt/kubernetes/ssl/admin.pem \
+      --embed-certs=true \
+      --client-key=/opt/kubernetes/ssl/admin-key.pem
+13：设置上下文参数
+   kubectl config set-context kubernetes \
+      --cluster=kubernetes \
+      --user=admin
+14：设置默认上下文
+   kubectl config use-context kubernetes
+15：验证kubectl调用Kube-api
+   kubectl get cs
+      NAME                 STATUS    MESSAGE             ERROR
+      controller-manager   Healthy   ok                  
+      scheduler            Healthy   ok                  
+      etcd-1               Healthy   {"health":"true"}   
+      etcd-2               Healthy   {"health":"true"}   
+      etcd-0               Healthy   {"health":"true"} 
+
+
+
+五、Node节点部署【单master:10.2.23.137节点执行，集中下发】
+1：准备软件包
+   tar zxvf kubernetes-node.tgz -C /usr/local/src/kubernetes
+   cd /usr/local/src/kubernetes/
+   cp server/bin/{kubelet,kube-proxy,kube-router} /opt/kubernetes/bin
+   scp server/bin/{kubelet,kube-proxy,kube-router} 10.2.23.31:/opt/kubernetes/bin
+   scp server/bin/{kubelet,kube-proxy,kube-router} 10.2.23.159:/opt/kubernetes/bin
+   scp server/bin/{kubelet,kube-proxy,kube-router} 10.2.23.158:/opt/kubernetes/bin
+2：创建角色绑定
+   kubectl create clusterrolebinding kubelet-bootstrap --clusterrole=system:node-bootstrapper --user=kubelet-bootstrap
+
+3：创建kubelet bootstrapping kubeconfig文件，设置集群参数
+   kubectl config set-cluster kubernetes \
+      --certificate-authority=/opt/kubernetes/ssl/ca.pem \
+      --embed-certs=true \
+      --server=https://10.2.23.137:6443 \
+      --kubeconfig=bootstrap.kubeconfig
+4：设置客户端认证参数
+   kubectl config set-credentials kubelet-bootstrap \
+      --token=b899cb9d91ae7a1a391899f48bff6c27 \
+      --kubeconfig=bootstrap.kubeconfig
+5：设置上下文参数
+   kubectl config set-context default \
+      --cluster=kubernetes \
+      --user=kubelet-bootstrap \
+      --kubeconfig=bootstrap.kubeconfig
+6：选择默认上下文并下发至所有节点
+   kubectl config use-context default --kubeconfig=bootstrap.kubeconfig
+   cp bootstrap.kubeconfig /opt/kubernetes/cfg
+   scp bootstrap.kubeconfig 10.2.23.31:/opt/kubernetes/cfg
+   scp bootstrap.kubeconfig 10.2.23.159:/opt/kubernetes/cfg
+   scp bootstrap.kubeconfig 10.2.23.158:/opt/kubernetes/cfg
+7：创建CNI、kubelet及kube-proxy目录
+   mkdir -p /etc/cni/net.d
+   mkdir /var/lib/{kubelet,kube-proxy}
+8：部署kubelet服务【所有节点执行】
+   vim /etc/systemd/system/kubelet.service
+             [Unit]
+             Description=Kubernetes Kubelet
+             Documentation=https://github.com/GoogleCloudPlatform/kubernetes
+             After=docker.service
+             Requires=docker.service
+
+             [Service]
+             WorkingDirectory=/var/lib/kubelet
+             ExecStart=/opt/kubernetes/bin/kubelet \
+             --address=10.2.23.137 \
+             --hostname-override=10.2.23.137 \
+             --pod-infra-container-image=harbor.internal.zenmen.com/basis/pause-amd64:3.0 \
+             --experimental-bootstrap-kubeconfig=/opt/kubernetes/cfg/bootstrap.kubeconfig \
+             --kubeconfig=/opt/kubernetes/cfg/kubelet.kubeconfig \
+             --cert-dir=/opt/kubernetes/ssl \
+             --network-plugin=cni \
+             --cluster-dns=10.201.0.2 \
+             --cluster-domain=cluster.local. \
+             --fail-swap-on=false \
+             --logtostderr=true \
+             --v=2 \
+             --logtostderr=false \
+             --log-dir=/opt/kubernetes/log
+            Restart=on-failure
+            RestartSec=5
+
+            [Install]
+            WantedBy=multi-user.target
+      systemctl daemon-reload
+      systemctl enable kubelet
+      systemctl start kubelet
+9：查看并批准kubelet的TLS请求，正式加入集群作为计算节点
+      kubectl get csr
+      kubectl get csr | grep 'Pending' | awk 'NR>0{print $1}' | xargs kubectl certificate approve
+      kubectl get node -o wide
+10：创建kube-proxy证书请求
+      vim kube-proxy-csr.json
+{
+  "CN": "system:kube-proxy",
+  "hosts": [],
+  "key": {
+    "algo": "rsa",
+    "size": 2048
+  },
+  "names": [
+    {
+      "C": "CN",
+      "ST": "BeiJing",
+      "L": "BeiJing",
+      "O": "k8s",
+      "OU": "System"
+    }
+  ]
+}
+11：生成证书并分发至所有节点
+   cfssl gencert -ca=/opt/kubernetes/ssl/ca.pem \
+      -ca-key=/opt/kubernetes/ssl/ca-key.pem \
+      -config=/opt/kubernetes/ssl/ca-config.json \
+      -profile=kubernetes  kube-proxy-csr.json | cfssljson -bare kube-proxy
+   cp kube-proxy*.pem /opt/kubernetes/ssl
+   scp kube-proxy*.pem 10.2.23.31:/opt/kubernetes/ssl
+   scp kube-proxy*.pem 10.2.23.159:/opt/kubernetes/ssl
+   scp kube-proxy*.pem 10.2.23.158:/opt/kubernetes/ssl
+12：创建kube-proxy配置文件并分发至所有节点
+   kubectl config set-cluster kubernetes \
+      --certificate-authority=/opt/kubernetes/ssl/ca.pem \
+      --embed-certs=true \
+      --server=https://10.2.23.137:6443 \
+      --kubeconfig=kube-proxy.kubeconfig
+   kubectl config set-credentials kube-proxy \
+      --client-certificate=/opt/kubernetes/ssl/kube-proxy.pem \
+      --client-key=/opt/kubernetes/ssl/kube-proxy-key.pem \
+      --embed-certs=true \
+      --kubeconfig=kube-proxy.kubeconfig
+   kubectl config set-context default \
+      --cluster=kubernetes \
+      --user=kube-proxy \
+      --kubeconfig=kube-proxy.kubeconfig
+   kubectl config use-context default --kubeconfig=kube-proxy.kubeconfig
+   cp kube-proxy.kubeconfig /opt/kubernetes/cfg/
+   scp kube-proxy.kubeconfig 10.2.23.31:/opt/kubernetes/cfg
+   scp kube-proxy.kubeconfig 10.2.23.159:/opt/kubernetes/cfg
+   scp kube-proxy.kubeconfig 10.2.23.158:/opt/kubernetes/cfg
+13：部署kube-proxy服务【所有节点执行】
+   vim /etc/systemd/system/kube-proxy.service
+            [Unit]
+            Description=Kubernetes Kube-Proxy Server
+            Documentation=https://github.com/GoogleCloudPlatform/kubernetes
+            After=network.target
+
+            [Service]
+            WorkingDirectory=/var/lib/kube-proxy
+            ExecStart=/opt/kubernetes/bin/kube-proxy \
+            --bind-address=10.2.23.137 \
+            --hostname-override=10.2.23.137 \
+            --kubeconfig=/opt/kubernetes/cfg/kube-proxy.kubeconfig \
+            --feature-gates=SupportIPVSProxyMode=true \
+            --v=2 \
+            --logtostderr=false \
+            --log-dir=/opt/kubernetes/log
+
+           Restart=on-failure
+           RestartSec=5
+           LimitNOFILE=65536
+
+           [Install]
+           WantedBy=multi-user.target
+      systemctl daemon-reload
+      systemctl enable kube-proxy
+      systemctl start kube-proxy
+      systemctl status kube-proxy
+14：部署CNI支持
+      tar zxvf cni.tgz -C /opt
+15：至此二进制Kubernetes集群已手动部署完毕，网络插件可参考网络篇文档结合容器集群使用分配网络
+
+
 # 5：自动化二进制部署kubernetes集群
+节点数：4，master及node节点均作为计算节点使用
+节点IP：10.2.23.137、10.2.23.31、10.2.23.159、10.2.23.158
+master&etcd集群：10.2.23.137、10.2.23.31、10.2.23.159
+node节点：10.2.23.158
+一、软件版本明细
+      测试通过系统：CentOS7.x & Ubuntu16.x
+      salt-ssh：2019.2.3
+      kubernetes：10.15.3
+      etcd：3.3.18
+      Docker：18.06.3-ce
+      Calico：2.6.10
+      CNI：0.7.0
+
+二、架构介绍
+      1：使用Salt Grains进行角色定义，增加灵活性，便于批量下发ssl
+      2：使用Salt Pillar进行配置项管理，保证安全性
+      3：使用Salt-SSH执行状态，不需要安装Agent，保证通用性
+      4：使用Kubernetes当前稳定版本v1.15.3，保证集群稳定性
+      5：使用Salt-ssl管理批量模板，通过salt-ssh批量下发
+
+三、系统初始化
+      1：设置salt-master节点/etc/hosts保证主机名能够解析
+            [root@ops-nxm-standby-40 ~]# cat /etc/hosts
+            10.2.23.137 master
+            10.2.23.31 node1
+            10.2.23.159 node2
+            10.2.23.158 node3
+      2：在salt-master节点执行ssh-keygen生成秘钥下发至所有节点，实行ssh免密登陆
+      3：关闭SElinux和防火墙
+            vim /etc/sysconfig/selinux
+      4：关闭networkmanageer和防火墙开机自启动
+            systemctl disable firewalld
+            systemctl disable networkmanager
+
+
+四、安装salt-ssh并配置代码
+1：安装salt-ssh，salt-master服务器节点需能上外网
+      yum install -y https://mirrors.aliyun.com/epel/epel-release-latest-7.noarch.rpm
+   yum install -y https://mirrors.aliyun.com/saltstack/yum/redhat/salt-repo-latest-2.el7.noarch.rpm
+   sed -i "s/repo.saltstack.com/mirrors.aliyun.com\/saltstack/g" /etc/yum.repos.d/salt-latest.repo
+   yum install -y salt-ssh
+2：获取代码树目录并解压至相关目录
+   tar zxvf salt-ssh.tgz -C /srv/
+   mv /srv/master /etc/salt
+      mv /srv/roster /etc/salt
+
+
+五、管理salt-ssh节点以及角色分配
+      1：k8s-role：设置k8s的角色
+      2：etcd-role：设置etcd的角色
+      3：etcd-name：如果对一台机器设置etcd-role就必须设置etcd-name
+      4：设置详细配置
+            vim /etc/salt/roster
+                  master:
+                  host: 10.2.23.137
+                  user: root
+                  priv: /root/.ssh/id_rsa
+                  minion_opts:
+                  grains:
+                  k8s-role: master
+                  etcd-role: node
+                  etcd-name: etcd-node1
+                  node1:
+                  host: 10.2.23.31
+                  user: root
+                  priv: /root/.ssh/id_rsa
+                  minion_opts:
+                  grains:
+                  k8s-role: master
+                  etcd-role: node
+                  etcd-name: etcd-node2
+                  node2:
+                  host: 10.2.23.159
+                  user: root
+                  priv: /root/.ssh/id_rsa
+                  minion_opts:
+                  grains:
+                  k8s-role: master
+                  etcd-role: node
+                  etcd-name: etcd-node3
+                  node3:
+                  host: 10.2.23.158
+                  user: root
+                  priv: /root/.ssh/id_rsa
+                  minion_opts:
+                  grains:
+                  k8s-role: node
+      5：修改实际对应的salt-pillar配置
+            vim /srv/pillar/k8s.sls
+                  # -*- coding: utf-8 -*-
+                  #设置Master的IP地址(必须修改)
+                  MASTER_IP: "10.2.23.137"
+                  #设置master集群的IP(必须修改)
+                  MASTER_ONE: "10.2.23.137"
+                  MASTER_TWO: "10.2.23.31"
+                  MASTER_THREE: "10.2.23.159"
+                  #设置ETCD集群访问地址（必须修改）
+                  ETCD_ENDPOINTS: "https://10.2.23.137:2379,https://10.2.23.31:2379,https://10.2.23.159:2379"
+                  #设置ETCD集群初始化列表（必须修改）
+                  ETCD_CLUSTER: "etcd-node1=https://10.2.23.137:2380,etcd-node2=https://10.2.23.31:2380,etcd-node3=https://10.2.23.159:2380"
+                  #通过Grains FQDN自动获取本机IP地址，请注意保证主机名解析到本机IP地址
+                  NODE_IP: {{ grains['fqdn_ip4'][0] }}
+                  #设置BOOTSTARP的TOKEN，可以自己生成
+                  BOOTSTRAP_TOKEN: "bc7709af7182f88ab54f87a326c82384"
+                  #配置Service IP地址段
+                  SERVICE_CIDR: "10.201.0.0/16"
+                  #Kubernetes服务 IP (从 SERVICE_CIDR 中预分配)
+                  CLUSTER_KUBERNETES_SVC_IP: "10.201.0.1"
+                  #Kubernetes DNS 服务 IP (从 SERVICE_CIDR 中预分配)
+                  CLUSTER_DNS_SVC_IP: "10.201.0.2"
+                  #设置Node Port的端口范围
+                  NODE_PORT_RANGE: "0-65535"
+                  #设置POD的IP地址段
+                  POD_CIDR: "10.200.0.0/16"
+                  #设置集群的DNS域名
+                  CLUSTER_DNS_DOMAIN: "cluster.local."
+                  #设置Docker Registry地址
+                  DOCKER_REGISTRY: "harbor.internal.zenmen.com"
+
+
+六、执行SaltStack状态
+      1：测试salt-ssh联通性
+            salt-ssh '*' test.ping
+         node2:
+             True
+         node1:
+             True
+         master:
+             True
+         node3:
+             True
+   2：执行高级状态，部署基础组件ETCD，ETCD必须最先部署
+      salt-ssh -L 'master,node1,node2' state.sls k8s.etcd
+   3：部署K8s集群，包比较大，时长会在五分钟左右。期间如网络原因中断，重新执行即可【不太建议】
+      salt-ssh '*' state.highstate
+      4：逐步执行部署，比较直观
+             salt-ssh -L 'master,node1,node2' state.sls k8s.master :master节点部署
+             salt-ssh -L ’node3‘ state.sls k8s.node :node节点部署
+             salt-ssh '*' state.sls k8s.calico :calico网络组件部署
+      5：测试K8s集群状态【任意master节点执行】
+             kubectl get cs：检测集群组件健康状态
+             kubectl get node -o wide：检测节点健康状态
+             kubectl run test --image=alping --replicas=1：添加Pod，检测是否正常运行
+
+七、新增node节点操作
+1：添加sal-ssh master节点免密key至新增节点服务器上，设置ssh免密登陆
+2：在salt-ssh master节点/etc/salt/roster文件里，按照格式添加对应节点信息
+      vim /etc/salt/roster
+            node4:
+            host: 10.2.23.x
+            user: root
+            priv: /root/.ssh/id_rsa
+            minion_opts:
+            grains:
+            k8s-role: node
+3：执行salt-ssh state.sls部署node节点
+      salt-ssh 'node4' state.highstate
+
+
 # 6：专区+混部混合云网络架构
+一、当前业务环境思考
+连尚网络作为一家提供给用户免费上网，读书，安心支付的互联网公司，主要业务均为线上提供服务。在当前技术互联网技术浪潮发展的今天，
+在基础运维体系中决心引入容器集群来构造全面的devops体系，在业务的持续集成/持续发布，业务的高可用、容灾，运维方面的基础工作效率
+皆能得到进一步的提升。而线上业务最重要的则是稳定性，在引入kubernetes编排容器集群过程中，则必须极力避免业务的停摆状态。这就突出
+业务的平滑过渡，在老环境中的业务迁移至容器集群中期间避免服务终止情况出现。理想状态就是业务的无隔离化迁移，容器集群网络必须与宿主
+机相同，与整个大二层网络互联互通，保证迁移过程中业务各模块间的互通有无。而在连尚网络目前数据量急剧增加的今天，业务容器化之后数据
+传输性能也必须和物理服务器网络性能相媲美，需拿出一种结合当前业务环境的最优容器集群网络方案。
+
+
+二、结合实际业务环境集群及网络结构设计「同集群适用于部署两套网络架构，做网络策略隔离」
+混部网络架构：适用于利用线下机房资源空闲服务器，部署节点运行容器测试及预发布环境。「网络性能不足」
+网络组件：calico，使用ipinip模式，将Pod网络路由发布至RR节点
+网络模式：Router Reflector模式，使用几台高性能计算节点作为路由反射器，且RR之间分布在不同的机架下
+                   提高了可靠性的同时增加了网络的吞吐能力，RR再与下层计算节点建立IBGP，存储全集群路由信息并发布至上层Tor。
+网络结构：所有容器集群节点+RR节点作为一个AS自治专区，RR节点与上层TOR建立EBGP，从现有网络中划出一个大段为Pod使用，在核心交换机中放行
+网络拓补：
+
+专区网络架构：适用于单独组机柜放置专用服务器，部署节点运行容器生产环境。「网络性能=物理网络性能」
+网络组件：calico，使用bgp模式，将Pod网络路由直接发布至上层Tor
+网络模式：Router Reflector模式，使用上层TOR作为路由反射器，Node直接与Tor建立IBGP邻居，Tor存储全集群路由信息并发布全网。
+网络结构：所有容器集群节点与专区TOR形成一个AS自治域，从现有网络中划出一个大段为Pod使用，在核心交换机中放行
+
+几个原则
+1.同一个主机上的容器直接走宿主机网桥
+2.同一机架上的容器访问只走TOR交换机
+3.不同机架上容器访问走核心交换机
+4.主机和tor交换机连接同一个AS IBGP+路由反射器模式
+5.TOR和核心交换机之间不通过AS走EBGP ，为了防止TOR交换机同步所有路由造成性能低下，需要配置只出不进的学习规则
+容器集群拓补：
+
+
+
+三、实际操作过程
+1：部署容器集群，参考：手动容器集群部署 & 自动化容器集群部署
+2：部署Calico网络，参考：Calico网络部署
+3：部署kube-router分配IP池并做负载功能，参考：kube-router部署
+4：执行calicoctl node status检测网络组件状态
+5：协同网络人员查看交换机上pod路由发布效果
+四、验证网络连通性
+1：启动多个pod，运行在集群中，kubectl apply -f  test-k8s
+test-k8s.tgz
+2：查看pod状态
+kubectl get pods -o wide
+
+3：Pod网络与宿主机间网络通信
+
+4：Pod与Pod之间网络通信
+
+5：异网段非node节点与Pod之间网络通信
